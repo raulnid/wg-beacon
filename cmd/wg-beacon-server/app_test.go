@@ -155,8 +155,8 @@ func TestHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := do(http.MethodGet, "/healthz", nil); got != http.StatusOK {
-		t.Errorf("GET /healthz: got %d", got)
+	if got := do(http.MethodGet, "/healthz", nil); got != http.StatusNotFound {
+		t.Errorf("GET /healthz: got %d, want 404", got)
 	}
 	if got := do(http.MethodGet, "/beacon", nil); got != http.StatusMethodNotAllowed {
 		t.Errorf("GET: got %d", got)

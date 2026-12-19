@@ -94,9 +94,7 @@ CLI flags: `-keygen` (generate a hex NaCl box keypair and exit), `-once` (send a
 | `ALLOW_PRIVATE_IPS` | no | `false` | Set `true` to permit RFC1918/ULA private IPs |
 | `STATE_FILE` | no | *(none)* | Path to persist last accepted IP & replay timestamp across restarts (systemd sets `/var/lib/wg-beacon/state.json`) |
 
-The server also exposes `GET /healthz` (`200 OK`) for liveness probes and handles `SIGINT`/`SIGTERM` gracefully.
-
-CLI flags: `-keygen` (generate a hex NaCl box keypair and exit).
+CLI flags: `-keygen` (generate a hex NaCl box keypair and exit). Handles `SIGINT`/`SIGTERM` gracefully.
 
 ## Setup
 

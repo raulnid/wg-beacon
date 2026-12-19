@@ -114,11 +114,6 @@ func (a *App) Close() error {
 
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok\n")
-	})
 	mux.HandleFunc("POST /"+a.cfg.Endpoint, a.handleUpdateIP)
 	return mux
 }
