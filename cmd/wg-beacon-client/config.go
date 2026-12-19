@@ -11,12 +11,6 @@ import (
 	"wg-beacon/internal/envfile"
 )
 
-var defaultIPProviders = []string{
-	"https://api.ipify.org",
-	"https://icanhazip.com",
-	"https://ifconfig.me/ip",
-}
-
 type Config struct {
 	Scheme          string
 	Host            string
@@ -88,9 +82,7 @@ func loadConfig() (*Config, error) {
 func parseProviders(raw string) ([]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		out := make([]string, len(defaultIPProviders))
-		copy(out, defaultIPProviders)
-		return out, nil
+		return nil, nil // direct mode: server derives client IP from the TCP peer address
 	}
 	var out []string
 	for _, item := range strings.Split(raw, ",") {

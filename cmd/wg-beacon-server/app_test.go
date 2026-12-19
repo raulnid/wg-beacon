@@ -267,3 +267,62 @@ func TestStatePersistenceAndRestore(t *testing.T) {
 		t.Fatalf("expected 401 on replayed message after restart, got %d", rec2.Code)
 	}
 }
+
+func TestHandlerDirectPeerIP(t *testing.T) {
+	cPub, cPriv, _ := box.GenerateKey(rand.Reader)
+	sPub, sPriv, _ := box.GenerateKey(rand.Reader)
+	wg := &fakeWG{peers: []wgtypes.Peer{{PublicKey: peerKey}}}
+	a := newTestApp(wg)
+	a.cipher = beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
+	h := a.routes()
+
+	clientCipher := beacon.NewCipher(beacon.Keys{Peer: *sPub, Private: *cPriv})
+
+	// Loopback RemoteAddr must be rejected for timestamp-only beacons.
+	msgLoopback, err := clientCipher.Seal("", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBad := httptest.NewRequest(http.MethodPost, "/beacon", bytes.NewReader(msgLoopback))
+	reqBad.RemoteAddr = "127.0.0.1:54321"
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for loopback RemoteAddr, got %d", recBad.Code)
+	}
+
+	// Valid public IPv4 RemoteAddr updates the WireGuard peer with zero payload IP.
+	msgV4, err := clientCipher.Seal("", time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgV4) != 48 {
+		t.Fatalf("expected 48-byte timestamp-only beacon, got %d", len(msgV4))
+	}
+	reqV4 := httptest.NewRequest(http.MethodPost, "/beacon", bytes.NewReader(msgV4))
+	reqV4.RemoteAddr = "203.0.113.42:54321"
+	recV4 := httptest.NewRecorder()
+	h.ServeHTTP(recV4, reqV4)
+	if recV4.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recV4.Code)
+	}
+	if len(wg.updates) != 1 || wg.updates[0].Peers[0].Endpoint.String() != "203.0.113.42:51820" {
+		t.Fatalf("expected endpoint 203.0.113.42:51820, got %+v", wg.updates)
+	}
+
+	// Valid public IPv6 RemoteAddr works too.
+	msgV6, err := clientCipher.Seal("", time.Now().Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqV6 := httptest.NewRequest(http.MethodPost, "/beacon", bytes.NewReader(msgV6))
+	reqV6.RemoteAddr = "[2001:db8::9]:54321"
+	recV6 := httptest.NewRecorder()
+	h.ServeHTTP(recV6, reqV6)
+	if recV6.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", recV6.Code)
+	}
+	if len(wg.updates) != 2 || wg.updates[1].Peers[0].Endpoint.String() != "[2001:db8::9]:51820" {
+		t.Fatalf("expected endpoint [2001:db8::9]:51820, got %+v", wg.updates)
+	}
+}

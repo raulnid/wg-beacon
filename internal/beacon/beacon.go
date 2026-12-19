@@ -30,7 +30,7 @@ const (
 	keySize        = 32
 	maxKeyFileSize = 256
 	maxIPTextLen   = 45
-	minMessageSize = nonceSize + box.Overhead + tsSize + 2
+	minMessageSize = nonceSize + box.Overhead + tsSize
 )
 
 var (
@@ -161,7 +161,9 @@ func (c *Cipher) Seal(ip string, now time.Time) ([]byte, error) {
 }
 
 // Open decrypts msg, verifies the timestamp window and monotonic replay guard,
-// and validates the embedded IP address.
+// and validates any embedded IP address. If the client sent a timestamp-only
+// beacon (no embedded IP), Open returns ip == "" so the server can use the
+// authenticated TCP peer address directly.
 func (c *Cipher) Open(msg []byte, now time.Time, last int64) (string, int64, error) {
 	if len(msg) < minMessageSize || len(msg) > MaxMessageSize {
 		return "", 0, ErrMalformed
@@ -172,7 +174,7 @@ func (c *Cipher) Open(msg []byte, now time.Time, last int64) (string, int64, err
 	if !ok {
 		return "", 0, ErrAuth
 	}
-	if len(plain) <= tsSize {
+	if len(plain) < tsSize {
 		return "", 0, ErrMalformed
 	}
 	ts := int64(binary.BigEndian.Uint64(plain[:tsSize])) //nolint:gosec // overflow just yields a rejected ts
@@ -181,6 +183,9 @@ func (c *Cipher) Open(msg []byte, now time.Time, last int64) (string, int64, err
 	}
 	if ts <= last {
 		return "", 0, ErrReplay
+	}
+	if len(plain) == tsSize {
+		return "", ts, nil
 	}
 	addr, err := ValidateIP(string(plain[tsSize:]), c.allowPrivate)
 	if err != nil {

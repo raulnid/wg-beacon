@@ -41,7 +41,11 @@ func NewApp(cfg *Config) (*App, error) {
 		return nil, err
 	}
 	cipher.AllowPrivateIPs(cfg.AllowPrivateIPs)
-	log.Printf("reporting public IP to %s every %s", cfg.TargetURL, cfg.Interval)
+	if len(cfg.IPProviders) == 0 {
+		log.Printf("beaconing directly to %s every %s (server uses peer IP)", cfg.TargetURL, cfg.Interval)
+	} else {
+		log.Printf("reporting public IP to %s every %s", cfg.TargetURL, cfg.Interval)
+	}
 	return &App{
 		cfg:    cfg,
 		cipher: cipher,
@@ -50,18 +54,22 @@ func NewApp(cfg *Config) (*App, error) {
 }
 
 func (a *App) Run(ctx context.Context) error {
-	ip, err := a.fetchPublicIP(ctx)
-	if err != nil {
-		return fmt.Errorf("fetching public IP: %w", err)
+	var ip string
+	if len(a.cfg.IPProviders) > 0 {
+		var err error
+		ip, err = a.fetchPublicIP(ctx)
+		if err != nil {
+			return fmt.Errorf("fetching public IP: %w", err)
+		}
 	}
 	msg, err := a.cipher.Seal(ip, time.Now())
 	if err != nil {
 		return err
 	}
 	if err := a.postIP(ctx, msg); err != nil {
-		return fmt.Errorf("reporting IP to server: %w", err)
+		return fmt.Errorf("reporting beacon to server: %w", err)
 	}
-	if ip != a.lastIP {
+	if ip != "" && ip != a.lastIP {
 		log.Printf("reported public IP %s", ip)
 		a.lastIP = ip
 	}

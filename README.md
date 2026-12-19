@@ -3,7 +3,7 @@
 [![ci](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml/badge.svg)](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A lightweight Go client/server tool that keeps a WireGuard peer's endpoint up to date when its public IP changes. The client fetches its public IP on an interval and POSTs an authenticated, encrypted beacon to the server, which updates the peer directly over Linux Netlink (`wgctrl`) without shelling out to `wg`.
+A lightweight Go client/server tool that keeps a WireGuard peer's endpoint up to date when its public IP changes. The client sends a 48-byte authenticated NaCl beacon directly to the server on an interval, and the server updates the peer directly over Linux Netlink (`wgctrl`) using the authenticated TCP peer address — **zero third-party IP lookup APIs** and **zero `wg` subprocesses**.
 
 > **Note:** I built this for my own homelab-to-VPS WireGuard tunnel (so the repo includes a Kaniko `Jenkinsfile` targeting my cluster's registry). Everything else is generic, MIT-licensed, and easy to drop onto any Linux box.
 
@@ -22,23 +22,25 @@ WireGuard roaming and `PersistentKeepalive` don't solve that:
 
 ```mermaid
 flowchart LR
-    C["wg-beacon-client<br/>(Homelab / K8s)"] -->|"HTTPS GET"| IP["Public IP providers<br/>(ipify -> icanhazip -> ifconfig.me)"]
-    C -->|"POST NaCl box<br/>nonce || ts || ip"| S["wg-beacon-server<br/>(VPS / systemd)"]
+    C["wg-beacon-client<br/>(Homelab / K8s)"] -->|"POST 48B NaCl box<br/>nonce || ts"| S["wg-beacon-server<br/>(VPS / systemd)"]
     S -->|"Linux Netlink (wgctrl)<br/>CAP_NET_ADMIN · UpdateOnly"| WG["Kernel WireGuard<br/>(wg0)"]
 ```
 
-1. The client fetches its public IP from an ordered list of HTTPS providers (with automatic fallback), refusing redirects and rejecting non-routable/bogon IPs.
-2. It seals `timestamp || ip` using a precomputed NaCl box shared key (X25519 + XSalsa20-Poly1305) and POSTs it to the server.
-3. The server checks the rate limit, decrypts with the precomputed shared key, validates the timestamp window and monotonic replay counter, and canonicalizes/validates the IP.
-4. The server queries `<WG_INTERFACE>` directly via Netlink (`wgctrl`). If the peer is already on `ip:PEER_PORT`, it does nothing. Otherwise it updates the peer with `UpdateOnly: true` (so the kernel refuses to create a missing peer) and atomically persists `(timestamp, ip)` to `STATE_FILE` if configured.
+1. On every `INTERVAL`, the client seals the current Unix timestamp with a precomputed NaCl box shared key (X25519 + XSalsa20-Poly1305) — 48 bytes total — and POSTs it directly to the server. No external IP-echo services are contacted.
+2. The server checks the rate limit, decrypts with the precomputed shared key, verifies the timestamp window and monotonic replay counter, and reads the client's real public IP straight from the TCP connection (`RemoteAddr`), rejecting non-routable/bogon addresses.
+3. The server queries `<WG_INTERFACE>` directly via Netlink (`wgctrl`). If the peer is already on `ip:PEER_PORT`, it does nothing. Otherwise it updates the peer with `UpdateOnly: true` (so the kernel refuses to create a missing peer) and atomically persists `(timestamp, ip)` to `STATE_FILE` if configured.
+
+*(If you run the server behind a reverse proxy or CDN, set `IP_PROVIDERS` on the client — it will fetch its public IP over HTTPS with fallback and seal it inside the NaCl box instead.)*
 
 `wg0.conf` is never modified and the tunnel is never restarted. On VPS reboot, `wg-beacon-server` reloads `STATE_FILE` at startup and immediately reapplies the last known endpoint (and replay timestamp) without waiting for the next client tick.
 
 ### Wire format
 
 ```
-nonce (24 bytes) || box.Seal( timestamp (8 bytes, big-endian unix seconds) || ip (ASCII, IPv4 or IPv6) )
+nonce (24 bytes) || box.Seal( timestamp (8 bytes, big-endian unix seconds) [|| ip (optional ASCII IPv4/IPv6)] )
 ```
+
+In the default direct mode, the plaintext is just the 8-byte timestamp (48 bytes total on the wire) and the server uses the authenticated TCP peer IP. If a client includes an explicit IP (via `IP_PROVIDERS`), the server validates and uses that instead.
 
 Messages are encrypted and authenticated with NaCl box (X25519 + XSalsa20-Poly1305). Plain HTTP is safe on the wire because box already provides confidentiality, integrity, and mutual authentication (and HTTPS is supported too via `SCHEME=https`).
 
@@ -74,7 +76,7 @@ Both binaries read environment variables. An optional `.env` file in the working
 | `ENDPOINT` | yes | | URL path on the server (leading `/` is stripped automatically) |
 | `SCHEME` | no | `http` | `http` or `https` (if server sits behind TLS/reverse proxy) |
 | `INTERVAL` | no | `5m` | Time between reports (Go duration, e.g. `300s`, `5m`) |
-| `IP_PROVIDERS` | no | `ipify,icanhazip,ifconfig.me` | Comma-separated `https://` plain-text IP echo endpoints |
+| `IP_PROVIDERS` | no | *(direct mode)* | Optional comma-separated `https://` IP echo URLs (only needed if the server sits behind a proxy/CDN; unset = zero external calls) |
 | `ALLOW_PRIVATE_IPS` | no | `false` | Set `true` to permit RFC1918/ULA private IPs (useful for lab testing) |
 
 CLI flags: `-keygen` (generate a hex NaCl box keypair and exit), `-once` (send a single report and exit).

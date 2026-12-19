@@ -41,6 +41,7 @@ func TestRoundtrip(t *testing.T) {
 		in   string
 		want string
 	}{
+		{"", ""},
 		{"203.0.113.7", "203.0.113.7"},
 		{"2001:db8::1", "2001:db8::1"},
 		{"2001:0db8::0001", "2001:db8::1"}, // canonicalized IPv6

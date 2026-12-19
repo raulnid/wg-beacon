@@ -86,10 +86,56 @@ func TestRunFallbackAndRoundtrip(t *testing.T) {
 	}
 }
 
+func TestRunDirectMode(t *testing.T) {
+	cPub, cPriv, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sPub, sPriv, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serverCipher := beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
+	var gotLen int
+	var gotIP string
+	beaconSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading body: %v", err)
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		gotLen = len(body)
+		ip, _, err := serverCipher.Open(body, time.Now(), 0)
+		if err != nil {
+			t.Errorf("opening beacon: %v", err)
+			http.Error(w, "unauth", http.StatusUnauthorized)
+			return
+		}
+		gotIP = ip
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer beaconSrv.Close()
+
+	app := &App{
+		cfg:    &Config{TargetURL: beaconSrv.URL + "/beacon"},
+		cipher: beacon.NewCipher(beacon.Keys{Peer: *sPub, Private: *cPriv}),
+		client: newHTTPClient(),
+	}
+
+	if err := app.Run(context.Background()); err != nil {
+		t.Fatalf("direct Run failed: %v", err)
+	}
+	if gotLen != 48 || gotIP != "" {
+		t.Fatalf("expected 48-byte timestamp-only beacon with empty IP, got len=%d ip=%q", gotLen, gotIP)
+	}
+}
+
 func TestParseProviders(t *testing.T) {
 	got, err := parseProviders("")
-	if err != nil || len(got) < 2 {
-		t.Fatalf("default providers failed: %v %v", got, err)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty IP_PROVIDERS should enable direct mode (nil), got %v %v", got, err)
 	}
 	got, err = parseProviders("https://api.ipify.org, https://icanhazip.com")
 	if err != nil || len(got) != 2 {

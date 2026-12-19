@@ -148,6 +148,15 @@ func (a *App) handleUpdateIP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if ip == "" {
+		peerIP, err := extractPeerIP(r.RemoteAddr, a.cfg.AllowPrivateIPs)
+		if err != nil {
+			log.Printf("rejected peer address %s: %v", r.RemoteAddr, err) //nolint:gosec // RemoteAddr is host:port set by net/http
+			http.Error(w, "Invalid peer address", http.StatusBadRequest)
+			return
+		}
+		ip = peerIP
+	}
 	a.last = ts
 
 	if err := a.setEndpoint(ip); err != nil {
@@ -159,6 +168,18 @@ func (a *App) handleUpdateIP(w http.ResponseWriter, r *http.Request) {
 		logWarn("saving state to %s: %v", a.cfg.StateFile, err)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func extractPeerIP(remoteAddr string, allowPrivate bool) (string, error) {
+	ap, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return "", err
+	}
+	addr, err := beacon.ValidateIP(ap.Addr().String(), allowPrivate)
+	if err != nil {
+		return "", err
+	}
+	return addr.String(), nil
 }
 
 // setEndpoint points the configured peer at ip:PEER_PORT over netlink, doing nothing if already set.
