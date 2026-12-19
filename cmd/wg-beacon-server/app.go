@@ -8,27 +8,28 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os/exec"
-	"strings"
+	"net/netip"
 	"sync"
 	"time"
+
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"wg-beacon/internal/beacon"
 )
 
 const (
 	maxBodySize     = beacon.MaxMessageSize
-	wgExecTimeout   = 5 * time.Second
 	shutdownTimeout = 5 * time.Second
 	rateBurst       = 5.0
 	ratePerSecond   = 1.0
 )
 
-// runner runs a command with a context and returns its stdout; swapped out in tests.
-type runner func(ctx context.Context, name string, args ...string) ([]byte, error)
-
-func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output() //nolint:gosec // args are validated config values and a validated IP
+// wgClient is the subset of *wgctrl.Client used by the server; swapped out in tests.
+type wgClient interface {
+	Device(name string) (*wgtypes.Device, error)
+	ConfigureDevice(name string, cfg wgtypes.Config) error
+	Close() error
 }
 
 // tokenBucket is a tiny zero-dependency rate limiter protecting the public endpoint.
@@ -66,7 +67,7 @@ func (b *tokenBucket) allow(now time.Time) bool {
 type App struct {
 	cfg     *Config
 	cipher  *beacon.Cipher
-	run     runner
+	wg      wgClient
 	limiter *tokenBucket
 
 	mu   sync.Mutex // guards last and serializes endpoint updates
@@ -79,12 +80,26 @@ func NewApp(cfg *Config) (*App, error) {
 		return nil, err
 	}
 	cipher.AllowPrivateIPs(cfg.AllowPrivateIPs)
+
+	wg, err := wgctrl.New()
+	if err != nil {
+		return nil, fmt.Errorf("opening WireGuard netlink client: %w", err)
+	}
+
 	return &App{
 		cfg:     cfg,
 		cipher:  cipher,
-		run:     execRunner,
+		wg:      wg,
 		limiter: newTokenBucket(ratePerSecond, rateBurst),
 	}, nil
+}
+
+// Close releases the underlying WireGuard netlink client.
+func (a *App) Close() error {
+	if a.wg != nil {
+		return a.wg.Close()
+	}
+	return nil
 }
 
 func (a *App) routes() http.Handler {
@@ -125,10 +140,7 @@ func (a *App) handleUpdateIP(w http.ResponseWriter, r *http.Request) {
 	}
 	a.last = ts
 
-	ctx, cancel := context.WithTimeout(r.Context(), wgExecTimeout)
-	defer cancel()
-
-	if err := a.setEndpoint(ctx, ip); err != nil {
+	if err := a.setEndpoint(ip); err != nil {
 		log.Printf("setting endpoint: %v", err)
 		http.Error(w, "Failed to update WireGuard endpoint", http.StatusInternalServerError)
 		return
@@ -136,35 +148,58 @@ func (a *App) handleUpdateIP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// setEndpoint points the configured peer at ip:PEER_PORT, doing nothing if it already is.
-func (a *App) setEndpoint(ctx context.Context, ip string) error {
-	ep := net.JoinHostPort(ip, a.cfg.PeerPort)
-	out, err := a.run(ctx, "wg", "show", a.cfg.Interface, "endpoints")
+// setEndpoint points the configured peer at ip:PEER_PORT over netlink, doing nothing if already set.
+func (a *App) setEndpoint(ip string) error {
+	addr, err := netip.ParseAddr(ip)
 	if err != nil {
-		return fmt.Errorf("wg show %s endpoints: %w", a.cfg.Interface, err)
+		return fmt.Errorf("invalid IP %q: %w", ip, err)
+	}
+	target := netip.AddrPortFrom(addr.Unmap(), uint16(a.cfg.PeerPort)) //nolint:gosec // PeerPort validated 1..65535
+
+	dev, err := a.wg.Device(a.cfg.Interface)
+	if err != nil {
+		return fmt.Errorf("reading WireGuard interface %s: %w", a.cfg.Interface, err)
 	}
 
 	found := false
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 && f[0] == a.cfg.PeerPublicKey {
-			if f[1] == ep {
+	for _, peer := range dev.Peers {
+		if peer.PublicKey == a.cfg.PeerKey {
+			if sameEndpoint(peer.Endpoint, target) {
 				return nil
 			}
 			found = true
 			break
 		}
 	}
-	// wg set would silently create a missing peer.
 	if !found {
 		return fmt.Errorf("peer %s is not configured on %s", a.cfg.PeerPublicKey, a.cfg.Interface)
 	}
 
-	if _, err := a.run(ctx, "wg", "set", a.cfg.Interface, "peer", a.cfg.PeerPublicKey, "endpoint", ep); err != nil {
-		return fmt.Errorf("wg set: %w", err)
+	err = a.wg.ConfigureDevice(a.cfg.Interface, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{
+			{
+				PublicKey:  a.cfg.PeerKey,
+				UpdateOnly: true,
+				Endpoint:   net.UDPAddrFromAddrPort(target),
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("configuring WireGuard peer: %w", err)
 	}
-	log.Printf("endpoint of %s set to %s", a.cfg.PeerPublicKey, ep)
+	log.Printf("endpoint of %s set to %s", a.cfg.PeerPublicKey, target)
 	return nil
+}
+
+func sameEndpoint(cur *net.UDPAddr, target netip.AddrPort) bool {
+	if cur == nil {
+		return false
+	}
+	curAddr, ok := netip.AddrFromSlice(cur.IP)
+	if !ok {
+		return false
+	}
+	return curAddr.Unmap() == target.Addr() && cur.Port == int(target.Port())
 }
 
 func (a *App) Run(ctx context.Context) error {

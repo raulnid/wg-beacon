@@ -1,10 +1,12 @@
 package main
 
 import (
-	"encoding/base64"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"wg-beacon/internal/envfile"
 )
@@ -15,8 +17,10 @@ type Config struct {
 	Endpoint        string
 	Interface       string
 	PeerPublicKey   string
-	PeerPort        string
+	PeerKey         wgtypes.Key
+	PeerPort        int
 	AllowPrivateIPs bool
+	StateFile       string
 }
 
 // loadConfig reads the environment, with an optional .env that never overrides real env vars.
@@ -29,7 +33,11 @@ func loadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	peerPort, err := envfile.ValidatePort("PEER_PORT", os.Getenv("PEER_PORT"))
+	peerPortStr, err := envfile.ValidatePort("PEER_PORT", os.Getenv("PEER_PORT"))
+	if err != nil {
+		return nil, err
+	}
+	peerPort, err := strconv.Atoi(peerPortStr)
 	if err != nil {
 		return nil, err
 	}
@@ -46,8 +54,9 @@ func loadConfig() (*Config, error) {
 		return nil, err
 	}
 
-	peerKey := strings.TrimSpace(os.Getenv("PEER_PUBLIC_KEY"))
-	if err := validateWGKey(peerKey); err != nil {
+	peerKeyStr := strings.TrimSpace(os.Getenv("PEER_PUBLIC_KEY"))
+	peerKey, err := parseWGKey(peerKeyStr)
+	if err != nil {
 		return nil, err
 	}
 
@@ -56,13 +65,15 @@ func loadConfig() (*Config, error) {
 		Port:            port,
 		Endpoint:        endpoint,
 		Interface:       iface,
-		PeerPublicKey:   peerKey,
+		PeerPublicKey:   peerKeyStr,
+		PeerKey:         peerKey,
 		PeerPort:        peerPort,
 		AllowPrivateIPs: envfile.ParseBool(os.Getenv("ALLOW_PRIVATE_IPS")),
+		StateFile:       strings.TrimSpace(os.Getenv("STATE_FILE")),
 	}, nil
 }
 
-// validateInterfaceName ensures WG_INTERFACE fits Linux IFNAMSIZ (1..15) and cannot be parsed as a CLI flag.
+// validateInterfaceName ensures WG_INTERFACE fits Linux IFNAMSIZ (1..15) and is safe.
 func validateInterfaceName(name string) error {
 	if len(name) == 0 || len(name) > 15 || name[0] == '-' {
 		return fmt.Errorf("WG_INTERFACE must be 1-15 safe characters and not start with '-': %q", name)
@@ -78,17 +89,14 @@ func validateInterfaceName(name string) error {
 	return nil
 }
 
-// validateWGKey checks that PEER_PUBLIC_KEY is a standard 32-byte base64 WireGuard key.
-func validateWGKey(key string) error {
-	if key == "" {
-		return fmt.Errorf("PEER_PUBLIC_KEY is required")
+// parseWGKey parses PEER_PUBLIC_KEY as a standard 32-byte base64 WireGuard public key.
+func parseWGKey(raw string) (wgtypes.Key, error) {
+	if raw == "" {
+		return wgtypes.Key{}, fmt.Errorf("PEER_PUBLIC_KEY is required")
 	}
-	if key[0] == '-' {
-		return fmt.Errorf("PEER_PUBLIC_KEY must not start with '-'")
+	k, err := wgtypes.ParseKey(raw)
+	if err != nil {
+		return wgtypes.Key{}, fmt.Errorf("PEER_PUBLIC_KEY must be a valid base64 WireGuard key: %w", err)
 	}
-	raw, err := base64.StdEncoding.DecodeString(key)
-	if err != nil || len(raw) != 32 {
-		return fmt.Errorf("PEER_PUBLIC_KEY must be a valid 32-byte base64 WireGuard public key")
-	}
-	return nil
+	return k, nil
 }

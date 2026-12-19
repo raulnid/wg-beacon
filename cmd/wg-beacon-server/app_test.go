@@ -2,83 +2,125 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/nacl/box"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"wg-beacon/internal/beacon"
 )
 
-// Valid 32-byte base64 WireGuard public key for tests.
-var peerKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+var (
+	peerKeyStr = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	peerKey    = mustParseKey(peerKeyStr)
+	otherKey   = mustParseKey(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x99}, 32)))
+)
 
-// fakeWG answers `wg show` with endpoints and records every call.
+func mustParseKey(s string) wgtypes.Key {
+	k, err := wgtypes.ParseKey(s)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+// fakeWG implements wgClient in memory and records ConfigureDevice calls.
 type fakeWG struct {
-	endpoints string
-	calls     [][]string
+	peers   []wgtypes.Peer
+	devErr  error
+	cfgErr  error
+	updates []wgtypes.Config
 }
 
-func (f *fakeWG) run(_ context.Context, name string, args ...string) ([]byte, error) {
-	f.calls = append(f.calls, append([]string{name}, args...))
-	if len(args) > 0 && args[0] == "show" {
-		return []byte(f.endpoints), nil
+func (f *fakeWG) Device(name string) (*wgtypes.Device, error) {
+	if f.devErr != nil {
+		return nil, f.devErr
 	}
-	return nil, nil
+	return &wgtypes.Device{Name: name, Peers: f.peers}, nil
 }
 
-func newTestApp(wg *fakeWG) *App {
-	a := &App{
-		cfg: &Config{Endpoint: "beacon", Interface: "wg0", PeerPublicKey: peerKey, PeerPort: "51820"},
+func (f *fakeWG) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+	if f.cfgErr != nil {
+		return f.cfgErr
 	}
-	if wg != nil {
-		a.run = wg.run
+	f.updates = append(f.updates, cfg)
+	for _, upd := range cfg.Peers {
+		for i := range f.peers {
+			if f.peers[i].PublicKey == upd.PublicKey {
+				f.peers[i].Endpoint = upd.Endpoint
+			}
+		}
 	}
-	return a
+	return nil
+}
+
+func (f *fakeWG) Close() error { return nil }
+
+func newTestApp(wg wgClient) *App {
+	return &App{
+		cfg: &Config{
+			Endpoint:      "beacon",
+			Interface:     "wg0",
+			PeerPublicKey: peerKeyStr,
+			PeerKey:       peerKey,
+			PeerPort:      51820,
+		},
+		wg: wg,
+	}
 }
 
 func TestSetEndpoint(t *testing.T) {
-	ctx := context.Background()
 	t.Run("unchanged", func(t *testing.T) {
-		wg := &fakeWG{endpoints: "OTHER=\t198.51.100.1:51820\n" + peerKey + "\t[2001:db8::1]:51820\n"}
-		if err := newTestApp(wg).setEndpoint(ctx, "2001:db8::1"); err != nil {
+		wg := &fakeWG{
+			peers: []wgtypes.Peer{
+				{PublicKey: otherKey, Endpoint: &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 51820}},
+				{PublicKey: peerKey, Endpoint: &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 51820}},
+			},
+		}
+		if err := newTestApp(wg).setEndpoint("2001:db8::1"); err != nil {
 			t.Fatal(err)
 		}
-		if len(wg.calls) != 1 {
-			t.Fatalf("expected only wg show, got %v", wg.calls)
+		if len(wg.updates) != 0 {
+			t.Fatalf("expected no ConfigureDevice call, got %d", len(wg.updates))
 		}
 	})
 	t.Run("changed", func(t *testing.T) {
-		wg := &fakeWG{endpoints: peerKey + "\t(none)\n"}
-		if err := newTestApp(wg).setEndpoint(ctx, "203.0.113.7"); err != nil {
+		wg := &fakeWG{
+			peers: []wgtypes.Peer{{PublicKey: peerKey}},
+		}
+		if err := newTestApp(wg).setEndpoint("203.0.113.7"); err != nil {
 			t.Fatal(err)
 		}
-		want := []string{"wg", "set", "wg0", "peer", peerKey, "endpoint", "203.0.113.7:51820"}
-		if len(wg.calls) != 2 || !slices.Equal(wg.calls[1], want) {
-			t.Fatalf("got %v, want second call %v", wg.calls, want)
+		if len(wg.updates) != 1 || len(wg.updates[0].Peers) != 1 {
+			t.Fatalf("expected 1 peer update, got %+v", wg.updates)
+		}
+		p := wg.updates[0].Peers[0]
+		if !p.UpdateOnly || p.PublicKey != peerKey || p.Endpoint.String() != "203.0.113.7:51820" {
+			t.Fatalf("unexpected peer config: %+v", p)
 		}
 	})
 	t.Run("peer missing", func(t *testing.T) {
-		wg := &fakeWG{endpoints: "OTHER=\t198.51.100.1:51820\n"}
-		if err := newTestApp(wg).setEndpoint(ctx, "203.0.113.7"); err == nil {
+		wg := &fakeWG{
+			peers: []wgtypes.Peer{{PublicKey: otherKey}},
+		}
+		if err := newTestApp(wg).setEndpoint("203.0.113.7"); err == nil {
 			t.Fatal("expected an error")
 		}
-		if len(wg.calls) != 1 {
-			t.Fatalf("wg set must not run, got %v", wg.calls)
+		if len(wg.updates) != 0 {
+			t.Fatalf("ConfigureDevice must not run for missing peer, got %d", len(wg.updates))
 		}
 	})
-	t.Run("wg show fails", func(t *testing.T) {
-		a := newTestApp(nil)
-		a.run = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("boom") }
-		if err := a.setEndpoint(ctx, "203.0.113.7"); err == nil {
+	t.Run("device lookup fails", func(t *testing.T) {
+		wg := &fakeWG{devErr: errors.New("netlink boom")}
+		if err := newTestApp(wg).setEndpoint("203.0.113.7"); err == nil {
 			t.Fatal("expected an error")
 		}
 	})
@@ -87,7 +129,12 @@ func TestSetEndpoint(t *testing.T) {
 func TestHandler(t *testing.T) {
 	cPub, cPriv, _ := box.GenerateKey(rand.Reader)
 	sPub, sPriv, _ := box.GenerateKey(rand.Reader)
-	a := newTestApp(&fakeWG{endpoints: peerKey + "\t203.0.113.7:51820\n"})
+	wg := &fakeWG{
+		peers: []wgtypes.Peer{
+			{PublicKey: peerKey, Endpoint: &net.UDPAddr{IP: net.ParseIP("203.0.113.7"), Port: 51820}},
+		},
+	}
+	a := newTestApp(wg)
 	a.cipher = beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
 	h := a.routes()
 
@@ -133,7 +180,7 @@ func TestHandler(t *testing.T) {
 func TestRateLimiter(t *testing.T) {
 	cPub, _, _ := box.GenerateKey(rand.Reader)
 	_, sPriv, _ := box.GenerateKey(rand.Reader)
-	a := newTestApp(&fakeWG{endpoints: peerKey + "\t203.0.113.7:51820\n"})
+	a := newTestApp(&fakeWG{})
 	a.cipher = beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
 	a.limiter = newTokenBucket(0.001, 2)
 	h := a.routes()
@@ -163,11 +210,11 @@ func TestConfigValidators(t *testing.T) {
 			t.Errorf("expected invalid interface %q", bad)
 		}
 	}
-	if err := validateWGKey(peerKey); err != nil {
+	if _, err := parseWGKey(peerKeyStr); err != nil {
 		t.Errorf("expected valid WG key, got %v", err)
 	}
 	for _, bad := range []string{"", "not-base64!", "-invalid", base64.StdEncoding.EncodeToString([]byte("short"))} {
-		if err := validateWGKey(bad); err == nil {
+		if _, err := parseWGKey(bad); err == nil {
 			t.Errorf("expected invalid WG key %q", bad)
 		}
 	}
