@@ -221,7 +221,7 @@ func (a *App) setEndpoint(ip string) error {
 	if err != nil {
 		return fmt.Errorf("configuring WireGuard peer: %w", err)
 	}
-	log.Printf("endpoint of %s set to %s", a.cfg.PeerPublicKey, target)
+	log.Printf("endpoint of %s set to %s", a.cfg.PeerPublicKey, target) //nolint:gosec // PeerPublicKey is validated base64 and target is a validated netip.AddrPort
 	return nil
 }
 
