@@ -2,88 +2,125 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"wg-beacon/internal/beacon"
 )
 
 const (
-	httpTimeout = 10 * time.Second
-	ipifyURL    = "https://api.ipify.org"
+	httpTimeout   = 10 * time.Second
+	maxIPBodySize = 64
 )
 
 type App struct {
 	cfg    *Config
-	keys   beacon.Keys
+	cipher *beacon.Cipher
 	client *http.Client
+	lastIP string
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: httpTimeout,
+		// Never follow redirects from public IP echo providers or beacon server.
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func NewApp(cfg *Config) (*App, error) {
-	serverPublic, err := beacon.ReadKey("pem/server_public")
+	cipher, err := beacon.LoadCipher("pem/server_public", "pem/client_private")
 	if err != nil {
-		return nil, fmt.Errorf("reading server public key: %w", err)
+		return nil, err
 	}
-	clientPrivate, err := beacon.ReadKey("pem/client_private")
-	if err != nil {
-		return nil, fmt.Errorf("reading client private key: %w", err)
-	}
-	log.Printf("trying to connect to %s:%s", cfg.Host, cfg.Port)
+	cipher.AllowPrivateIPs(cfg.AllowPrivateIPs)
+	log.Printf("reporting public IP to %s every %s", cfg.TargetURL, cfg.Interval)
 	return &App{
 		cfg:    cfg,
-		keys:   beacon.Keys{Peer: serverPublic, Private: clientPrivate},
-		client: &http.Client{Timeout: httpTimeout},
+		cipher: cipher,
+		client: newHTTPClient(),
 	}, nil
 }
 
-func (a *App) Run() error {
-	ip, err := a.fetchPublicIP()
+func (a *App) Run(ctx context.Context) error {
+	ip, err := a.fetchPublicIP(ctx)
 	if err != nil {
 		return fmt.Errorf("fetching public IP: %w", err)
 	}
-	msg, err := beacon.Seal(ip, time.Now(), a.keys)
+	msg, err := a.cipher.Seal(ip, time.Now())
 	if err != nil {
 		return err
 	}
-	if err := a.postIP(msg); err != nil {
+	if err := a.postIP(ctx, msg); err != nil {
 		return fmt.Errorf("reporting IP to server: %w", err)
+	}
+	if ip != a.lastIP {
+		log.Printf("reported public IP %s", ip)
+		a.lastIP = ip
 	}
 	return nil
 }
 
-func (a *App) fetchPublicIP() (string, error) {
-	resp, err := a.client.Get(ipifyURL)
+func (a *App) fetchPublicIP(ctx context.Context) (string, error) {
+	var errs []error
+	for _, providerURL := range a.cfg.IPProviders {
+		ip, err := a.fetchIPFrom(ctx, providerURL)
+		if err == nil {
+			return ip, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", providerURL, err))
+	}
+	return "", errors.Join(errs...)
+}
+
+func (a *App) fetchIPFrom(ctx context.Context, providerURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, providerURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := a.client.Do(req) //nolint:gosec // providerURL is validated config (https://)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("unexpected status %s", resp.Status)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIPBodySize))
 	if err != nil {
 		return "", err
 	}
-	ip := strings.TrimSpace(string(raw))
-	if net.ParseIP(ip) == nil {
-		return "", fmt.Errorf("invalid IP %q", ip)
+	addr, err := beacon.ValidateIP(string(raw), a.cfg.AllowPrivateIPs)
+	if err != nil {
+		return "", err
 	}
-	return ip, nil
+	return addr.String(), nil
 }
 
-func (a *App) postIP(msg []byte) error {
-	url := fmt.Sprintf("http://%s/%s", net.JoinHostPort(a.cfg.Host, a.cfg.Port), a.cfg.Endpoint)
-	resp, err := a.client.Post(url, "application/octet-stream", bytes.NewReader(msg))
+func (a *App) postIP(ctx context.Context, msg []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.TargetURL, bytes.NewReader(msg))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := a.client.Do(req) //nolint:gosec // TargetURL is validated config
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status %s", resp.Status)

@@ -1,129 +1,153 @@
 # wg-beacon
 
-A small client/server tool that keeps a WireGuard peer's endpoint current when its public IP changes. The client fetches its public IP every `INTERVAL` and POSTs it to the server, which runs `wg set` to point the peer at the new address.
+[![ci](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml/badge.svg)](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Messages are encrypted and authenticated with NaCl box (X25519 + XSalsa20-Poly1305). That only shares X25519 with WireGuard: WireGuard itself uses the Noise protocol with ChaCha20-Poly1305 and BLAKE2s. Plain HTTP is fine because box already gives confidentiality and authentication.
+A tiny, single-dependency (`golang.org/x/crypto`) Go client/server tool that keeps a WireGuard peer's endpoint up to date when its public IP changes. The client fetches its public IP on an interval and POSTs an authenticated, encrypted beacon to the server, which runs `wg set` to point the peer at the new address.
+
+> **Note:** I built this for my own homelab-to-VPS WireGuard tunnel (so the repo includes a Kaniko `Jenkinsfile` targeting my cluster's registry). Everything else is generic, MIT-licensed, and easy to drop onto any Linux box.
 
 ## Why
 
-The server is a VPS on OCI and the client is in a homelab with a dynamic IP. OCI's firewall only lets the client's WireGuard traffic in as return traffic: the server has to send first, to the client's current endpoint.
+The server is a VPS on OCI and the client runs inside a homelab behind a dynamic residential IP. OCI's firewall only lets the client's WireGuard UDP packets in as return traffic — the server has to send first, to the client's current endpoint.
 
-WireGuard roaming and `PersistentKeepalive` do not cover this:
+WireGuard roaming and `PersistentKeepalive` don't solve that:
 
-- Roaming updates a peer's endpoint only after the server receives an authenticated packet from the new address. Here the firewall drops those packets before they reach WireGuard, so the server never learns the new IP.
-- `PersistentKeepalive` on the server keeps sending to the old endpoint. On the client, its keepalives are dropped like any other packet.
+- **Roaming** only updates a peer's endpoint after the server receives an authenticated WireGuard packet from the new IP. Here the firewall drops those packets before they reach WireGuard.
+- **`PersistentKeepalive`** on the server keeps sending to the stale endpoint; keepalives from the client are dropped at the firewall.
 
-wg-beacon gets the new IP to the server over a separate HTTP port that is allowed in, so the server can start the handshake.
+`wg-beacon` sends the updated IP to the server over a separate HTTP(S) port so the server updates the kernel peer endpoint and initiates the handshake.
 
 ## How it works
 
-1. The client fetches its public IP from `api.ipify.org` and checks that it parses as an IP.
-2. It seals `timestamp || ip` with the server's public key and its own private key.
-3. The server opens the message with the client's public key and its own private key, then checks the timestamp.
-4. The server reads `wg show <WG_INTERFACE> endpoints`. If the peer's endpoint already equals `ip:PEER_PORT`, it does nothing. Otherwise it runs `wg set <WG_INTERFACE> peer <PEER_PUBLIC_KEY> endpoint <ip:PEER_PORT>`. If the peer is not on the interface it returns an error rather than letting `wg set` create it.
+```mermaid
+flowchart LR
+    C["wg-beacon-client<br/>(Homelab / K8s)"] -->|"HTTPS GET"| IP["Public IP providers<br/>(ipify -> icanhazip -> ifconfig.me)"]
+    C -->|"POST NaCl box<br/>nonce || ts || ip"| S["wg-beacon-server<br/>(VPS / systemd)"]
+    S -->|"wg show / wg set<br/>(CAP_NET_ADMIN)"| WG["Kernel WireGuard<br/>(wg0)"]
+```
 
-`wg0.conf` is never touched and the tunnel is never restarted.
+1. The client fetches its public IP from an ordered list of HTTPS providers (with automatic fallback), refusing redirects and rejecting non-routable/bogon IPs.
+2. It seals `timestamp || ip` using a precomputed NaCl box shared key (X25519 + XSalsa20-Poly1305) and POSTs it to the server.
+3. The server checks the rate limit, decrypts with the precomputed shared key, validates the timestamp window and monotonic replay counter, and canonicalizes/validates the IP.
+4. The server checks `wg show <WG_INTERFACE> endpoints`. If the peer is already on `ip:PEER_PORT`, it does nothing. Otherwise it runs `wg set <WG_INTERFACE> peer <PEER_PUBLIC_KEY> endpoint <ip:PEER_PORT>` (failing if the peer doesn't exist rather than silently creating one).
 
-### Message format
+`wg0.conf` is never modified and the tunnel is never restarted.
+
+### Wire format
 
 ```
 nonce (24 bytes) || box.Seal( timestamp (8 bytes, big-endian unix seconds) || ip (ASCII, IPv4 or IPv6) )
 ```
 
-The server rejects a message (HTTP 401) when:
+Messages are encrypted and authenticated with NaCl box (X25519 + XSalsa20-Poly1305). Plain HTTP is safe on the wire because box already provides confidentiality, integrity, and mutual authentication (and HTTPS is supported too via `SCHEME=https`).
 
-- it does not decrypt with the expected keys;
-- `|now - timestamp| > 2m`;
-- `timestamp <=` the last accepted timestamp, which is kept in memory (so a restart resets it, and the 2-minute window still applies).
+The server rejects requests when:
 
-A body that is shorter than the minimum or bigger than 256 bytes, or that holds an invalid IP, gets HTTP 400. Both machines need a reasonably synced clock (NTP).
+- **HTTP 429** — request rate exceeds the token bucket (1 req/s, burst 5);
+- **HTTP 400** — body is shorter than the minimum, larger than 256 bytes, or holds an invalid / non-routable IP (loopback, link-local, multicast, unspecified, or RFC1918 private unless opted in);
+- **HTTP 401** — authentication fails, `|now - timestamp| > 2m`, or `timestamp <= last` (in-memory monotonic replay guard).
 
-> **Protocol change:** the timestamp was added in this version. Older clients and servers cannot talk to newer ones, so deploy the client and the server together.
+Both hosts should run NTP so their clocks stay within the 2-minute window.
 
 ## Project structure
 
 ```
 wg-beacon/
-  cmd/wg-beacon-client/   # runs in the homelab k8s cluster (Dockerfile, Jenkinsfile)
-  cmd/wg-beacon-server/   # runs on the VPS under systemd
-  internal/beacon/        # key loading, Seal and Open
+  cmd/wg-beacon-client/       # runs in the homelab k8s cluster (Dockerfile, Jenkinsfile)
+  cmd/wg-beacon-server/       # runs on the VPS under systemd
+  internal/beacon/            # keypair generation, precomputed NaCl box Seal/Open, IP validation
+  internal/envfile/           # zero-dep optional .env loader + shared config validators
   deploy/wg-beacon-server.service
 ```
 
 ## Configuration
 
-Both binaries read environment variables. A `.env` file in the working directory is optional, and real environment variables take precedence over it.
+Both binaries read environment variables. An optional `.env` file in the working directory is loaded automatically, and real environment variables always take precedence.
 
-**Client**
+### Client
 
-| Variable   | Required | Default | Description |
-|------------|----------|---------|-------------|
-| `HOST`     | yes      |         | Server host or IP |
-| `PORT`     | yes      |         | Server HTTP port |
-| `ENDPOINT` | yes      |         | URL path the server listens on (no leading `/`) |
-| `INTERVAL` | no       | `5m`    | Time between reports (Go duration, e.g. `300s`, `5m`) |
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `HOST` | yes | | Server hostname or IP |
+| `PORT` | yes | | Server port (`1-65535`) |
+| `ENDPOINT` | yes | | URL path on the server (leading `/` is stripped automatically) |
+| `SCHEME` | no | `http` | `http` or `https` (if server sits behind TLS/reverse proxy) |
+| `INTERVAL` | no | `5m` | Time between reports (Go duration, e.g. `300s`, `5m`) |
+| `IP_PROVIDERS` | no | `ipify,icanhazip,ifconfig.me` | Comma-separated `https://` plain-text IP echo endpoints |
+| `ALLOW_PRIVATE_IPS` | no | `false` | Set `true` to permit RFC1918/ULA private IPs (useful for lab testing) |
 
-**Server**
+CLI flags: `-keygen` (generate a hex NaCl box keypair and exit), `-once` (send a single report and exit).
 
-| Variable          | Required | Default | Description |
-|-------------------|----------|---------|-------------|
-| `PORT`            | yes      |         | HTTP listen port |
-| `ENDPOINT`        | yes      |         | URL path to accept `POST`s on |
-| `WG_INTERFACE`    | no       | `wg0`   | WireGuard interface |
-| `PEER_PUBLIC_KEY` | yes      |         | WireGuard public key of the client peer |
-| `PEER_PORT`       | yes      |         | WireGuard UDP port to use in the client's endpoint |
+### Server
 
-Both exit at startup if a required value is missing or the keys cannot be read.
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `PORT` | yes | | HTTP listen port (`1-65535`) |
+| `BIND_ADDR` | no | *(all)* | Optional listen IP (e.g. `127.0.0.1` behind a reverse proxy) |
+| `ENDPOINT` | yes | | URL path to accept `POST` beacons on (leading `/` is stripped) |
+| `WG_INTERFACE` | no | `wg0` | WireGuard interface name (`1-15` safe chars) |
+| `PEER_PUBLIC_KEY` | yes | | WireGuard base64 public key of the client peer |
+| `PEER_PORT` | yes | | WireGuard UDP port for the client's endpoint (`1-65535`) |
+| `ALLOW_PRIVATE_IPS` | no | `false` | Set `true` to permit RFC1918/ULA private IPs |
+
+The server also exposes `GET /healthz` (`200 OK`) for liveness probes and handles `SIGINT`/`SIGTERM` gracefully.
+
+CLI flags: `-keygen` (generate a hex NaCl box keypair and exit).
 
 ## Setup
 
 ### 1. Generate keypairs
 
-These are NaCl box keys, separate from the WireGuard keys. Generate one pair per machine, for example with Go:
-
-```go
-pub, priv, _ := box.GenerateKey(rand.Reader)
-```
-
-Save each key hex-encoded in `pem/` under the binary's working directory:
-
-- client: `pem/client_private`, `pem/server_public`
-- server: `pem/server_private`, `pem/client_public`
-
-### 2. Client (k8s)
-
-Jenkins builds `hub.xzr.es/library/wg-beacon` from the `Dockerfile` at the repo root with kaniko. The image runs in `/app`, so mount `pem/` (and `.env`, if you use one) there, or set the variables on the pod.
-
-### 3. Server (VPS)
+These are NaCl box keys, separate from your WireGuard keys. Run `-keygen` once for the client and once for the server:
 
 ```bash
-GOOS=linux GOARCH=amd64 go build -o wg-beacon-server ./cmd/wg-beacon-server
+go run ./cmd/wg-beacon-client -keygen
+go run ./cmd/wg-beacon-server -keygen
+```
+
+Save each hex key (`0600` / `0640`) under `pem/` in the respective working directory:
+
+- **Client:** `pem/client_private`, `pem/server_public`
+- **Server:** `pem/server_private`, `pem/client_public`
+
+### 2. Client (Kubernetes / Container)
+
+The root [Dockerfile](Dockerfile) builds a static stripped binary on `distroless/static-debian12:nonroot` with `WORKDIR /app`. Mount `pem/` (and optionally `.env`) at `/app`, or pass config via environment variables.
+
+### 3. Server (VPS + systemd)
+
+```bash
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wg-beacon-server ./cmd/wg-beacon-server
 sudo install -m 0755 wg-beacon-server /usr/local/bin/
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin wg-beacon
 sudo install -d -o root -g wg-beacon -m 0750 /etc/wg-beacon /etc/wg-beacon/pem
-# copy pem/server_private, pem/client_public and .env into /etc/wg-beacon, readable by the wg-beacon group
+# copy pem/server_private, pem/client_public and .env into /etc/wg-beacon (chmod 0640, group wg-beacon)
 sudo install -m 0644 deploy/wg-beacon-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now wg-beacon-server
 ```
 
-The unit runs as the unprivileged `wg-beacon` user with only `CAP_NET_ADMIN` (enough for `wg show` and `wg set`), with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome` and `PrivateTmp`. It starts after `wg-quick@wg0.service`; change that if you use another interface.
+The systemd unit runs as the unprivileged `wg-beacon` user with only `CAP_NET_ADMIN`, strict filesystem/device/kernel isolation, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK`, `MemoryDenyWriteExecute=true`, and `@system-service` syscall filtering.
 
-**Trade-off:** because the server no longer writes `wg0.conf`, the endpoint it sets lives only in the kernel. After a VPS reboot `wg-quick` loads the old endpoint from `wg0.conf`, and the tunnel stays down until the next beacon arrives, at most one `INTERVAL` later.
+**Trade-off:** because the server never rewrites `wg0.conf`, the updated endpoint lives in kernel memory only. After a VPS reboot, `wg-quick` loads the old endpoint from `wg0.conf` until the next client beacon arrives (at most one `INTERVAL` later).
+
+## Security
+
+- **Authenticated encryption with precomputed shared secret:** X25519 scalar multiplication runs once at startup (`box.Precompute`) and the raw private key is wiped from memory immediately; per-request verification is a fast Poly1305 MAC check, resisting CPU-exhaustion floods.
+- **Replay & flood protection:** 2-minute timestamp skew check, monotonic replay guard, 256-byte body limit, `4 KiB` header cap, and a built-in token-bucket rate limiter.
+- **Strict input validation:** IPs are parsed and canonicalized via `net/netip` and checked against loopback, link-local, multicast, unspecified, and private ranges. `WG_INTERFACE`, `PEER_PUBLIC_KEY`, `PORT`, `PEER_PORT`, and `ENDPOINT` are validated at startup. `wg` is invoked directly via `exec.CommandContext` (5s timeout, never a shell).
+- **Minimal dependencies:** only `golang.org/x/crypto` in `go.mod` — zero third-party HTTP/env/CLI frameworks.
+- Never commit `pem/` or `.env` (`.gitignore` and `.dockerignore` exclude both).
 
 ## Development
 
 ```bash
 go vet ./...
-go test -race ./...
+go test -race -v ./...
 golangci-lint run
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same checks. Dependabot keeps Go modules and GitHub Actions up to date.
+## License
 
-## Security
-
-- Every message is encrypted and authenticated: the server rejects anything not authenticated with the client's key.
-- Timestamps and the replay check stop old messages from being replayed.
-- The server checks that the payload is a valid IP before running any command, and `wg` gets it as a separate argument, never through a shell.
-- Never commit `pem/` or `.env`. `.gitignore` covers them.
+[MIT](LICENSE)

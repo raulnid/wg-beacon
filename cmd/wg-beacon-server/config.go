@@ -1,46 +1,94 @@
 package main
 
 import (
-	"errors"
+	"encoding/base64"
 	"fmt"
-	"io/fs"
 	"os"
+	"strings"
 
-	"github.com/joho/godotenv"
+	"wg-beacon/internal/envfile"
 )
 
 type Config struct {
-	Port          string
-	Endpoint      string
-	Interface     string
-	PeerPublicKey string
-	PeerPort      string
+	BindAddr        string
+	Port            string
+	Endpoint        string
+	Interface       string
+	PeerPublicKey   string
+	PeerPort        string
+	AllowPrivateIPs bool
 }
 
 // loadConfig reads the environment, with an optional .env that never overrides real env vars.
 func loadConfig() (*Config, error) {
-	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := envfile.LoadOptional(".env"); err != nil {
 		return nil, fmt.Errorf("loading .env: %w", err)
 	}
-	cfg := &Config{
-		Port:          os.Getenv("PORT"),
-		Endpoint:      os.Getenv("ENDPOINT"),
-		Interface:     os.Getenv("WG_INTERFACE"),
-		PeerPublicKey: os.Getenv("PEER_PUBLIC_KEY"),
-		PeerPort:      os.Getenv("PEER_PORT"),
+
+	port, err := envfile.ValidatePort("PORT", os.Getenv("PORT"))
+	if err != nil {
+		return nil, err
 	}
-	if cfg.Interface == "" {
-		cfg.Interface = "wg0"
+	peerPort, err := envfile.ValidatePort("PEER_PORT", os.Getenv("PEER_PORT"))
+	if err != nil {
+		return nil, err
 	}
-	for name, v := range map[string]string{
-		"PORT":            cfg.Port,
-		"ENDPOINT":        cfg.Endpoint,
-		"PEER_PUBLIC_KEY": cfg.PeerPublicKey,
-		"PEER_PORT":       cfg.PeerPort,
-	} {
-		if v == "" {
-			return nil, fmt.Errorf("%s is required", name)
+	endpoint, err := envfile.NormalizeEndpoint(os.Getenv("ENDPOINT"))
+	if err != nil {
+		return nil, err
+	}
+
+	iface := strings.TrimSpace(os.Getenv("WG_INTERFACE"))
+	if iface == "" {
+		iface = "wg0"
+	}
+	if err := validateInterfaceName(iface); err != nil {
+		return nil, err
+	}
+
+	peerKey := strings.TrimSpace(os.Getenv("PEER_PUBLIC_KEY"))
+	if err := validateWGKey(peerKey); err != nil {
+		return nil, err
+	}
+
+	return &Config{
+		BindAddr:        strings.TrimSpace(os.Getenv("BIND_ADDR")),
+		Port:            port,
+		Endpoint:        endpoint,
+		Interface:       iface,
+		PeerPublicKey:   peerKey,
+		PeerPort:        peerPort,
+		AllowPrivateIPs: envfile.ParseBool(os.Getenv("ALLOW_PRIVATE_IPS")),
+	}, nil
+}
+
+// validateInterfaceName ensures WG_INTERFACE fits Linux IFNAMSIZ (1..15) and cannot be parsed as a CLI flag.
+func validateInterfaceName(name string) error {
+	if len(name) == 0 || len(name) > 15 || name[0] == '-' {
+		return fmt.Errorf("WG_INTERFACE must be 1-15 safe characters and not start with '-': %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return fmt.Errorf("WG_INTERFACE contains invalid character %q", c)
 		}
 	}
-	return cfg, nil
+	return nil
+}
+
+// validateWGKey checks that PEER_PUBLIC_KEY is a standard 32-byte base64 WireGuard key.
+func validateWGKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("PEER_PUBLIC_KEY is required")
+	}
+	if key[0] == '-' {
+		return fmt.Errorf("PEER_PUBLIC_KEY must not start with '-'")
+	}
+	raw, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		return fmt.Errorf("PEER_PUBLIC_KEY must be a valid 32-byte base64 WireGuard public key")
+	}
+	return nil
 }
