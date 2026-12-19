@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -217,5 +218,52 @@ func TestConfigValidators(t *testing.T) {
 		if _, err := parseWGKey(bad); err == nil {
 			t.Errorf("expected invalid WG key %q", bad)
 		}
+	}
+}
+
+func TestStatePersistenceAndRestore(t *testing.T) {
+	cPub, cPriv, _ := box.GenerateKey(rand.Reader)
+	sPub, sPriv, _ := box.GenerateKey(rand.Reader)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	// First server instance receives a valid beacon and saves state.
+	wg1 := &fakeWG{peers: []wgtypes.Peer{{PublicKey: peerKey}}}
+	a1 := newTestApp(wg1)
+	a1.cfg.StateFile = statePath
+	a1.cipher = beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
+
+	clientCipher := beacon.NewCipher(beacon.Keys{Peer: *sPub, Private: *cPriv})
+	now := time.Now()
+	msg, err := clientCipher.Seal("203.0.113.55", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	a1.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/beacon", bytes.NewReader(msg)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	// Simulate VPS reboot: new server instance with stale peer endpoint in kernel.
+	wg2 := &fakeWG{
+		peers: []wgtypes.Peer{
+			{PublicKey: peerKey, Endpoint: &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 51820}},
+		},
+	}
+	a2 := newTestApp(wg2)
+	a2.cfg.StateFile = statePath
+	a2.cipher = beacon.NewCipher(beacon.Keys{Peer: *cPub, Private: *sPriv})
+	a2.restoreState()
+
+	// Endpoint should be restored immediately on boot.
+	if len(wg2.updates) != 1 || wg2.updates[0].Peers[0].Endpoint.String() != "203.0.113.55:51820" {
+		t.Fatalf("expected endpoint restored to 203.0.113.55:51820, got %+v", wg2.updates)
+	}
+
+	// Replaying the pre-reboot message must still be rejected after restart!
+	rec2 := httptest.NewRecorder()
+	a2.routes().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/beacon", bytes.NewReader(msg)))
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed message after restart, got %d", rec2.Code)
 	}
 }

@@ -86,12 +86,22 @@ func NewApp(cfg *Config) (*App, error) {
 		return nil, fmt.Errorf("opening WireGuard netlink client: %w", err)
 	}
 
-	return &App{
+	app := &App{
 		cfg:     cfg,
 		cipher:  cipher,
 		wg:      wg,
 		limiter: newTokenBucket(ratePerSecond, rateBurst),
-	}, nil
+	}
+	app.restoreState()
+	return app, nil
+}
+
+func logInfo(format string, args ...any) {
+	log.Printf(format, args...)
+}
+
+func logWarn(format string, args ...any) {
+	log.Printf("warning: "+format, args...)
 }
 
 // Close releases the underlying WireGuard netlink client.
@@ -144,6 +154,9 @@ func (a *App) handleUpdateIP(w http.ResponseWriter, r *http.Request) {
 		log.Printf("setting endpoint: %v", err)
 		http.Error(w, "Failed to update WireGuard endpoint", http.StatusInternalServerError)
 		return
+	}
+	if err := saveState(a.cfg.StateFile, persistedState{LastTimestamp: ts, LastIP: ip}); err != nil {
+		logWarn("saving state to %s: %v", a.cfg.StateFile, err)
 	}
 	w.WriteHeader(http.StatusOK)
 }

@@ -3,7 +3,7 @@
 [![ci](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml/badge.svg)](https://github.com/raulnid/wg-beacon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A tiny, single-dependency (`golang.org/x/crypto`) Go client/server tool that keeps a WireGuard peer's endpoint up to date when its public IP changes. The client fetches its public IP on an interval and POSTs an authenticated, encrypted beacon to the server, which runs `wg set` to point the peer at the new address.
+A lightweight Go client/server tool that keeps a WireGuard peer's endpoint up to date when its public IP changes. The client fetches its public IP on an interval and POSTs an authenticated, encrypted beacon to the server, which updates the peer directly over Linux Netlink (`wgctrl`) without shelling out to `wg`.
 
 > **Note:** I built this for my own homelab-to-VPS WireGuard tunnel (so the repo includes a Kaniko `Jenkinsfile` targeting my cluster's registry). Everything else is generic, MIT-licensed, and easy to drop onto any Linux box.
 
@@ -24,15 +24,15 @@ WireGuard roaming and `PersistentKeepalive` don't solve that:
 flowchart LR
     C["wg-beacon-client<br/>(Homelab / K8s)"] -->|"HTTPS GET"| IP["Public IP providers<br/>(ipify -> icanhazip -> ifconfig.me)"]
     C -->|"POST NaCl box<br/>nonce || ts || ip"| S["wg-beacon-server<br/>(VPS / systemd)"]
-    S -->|"wg show / wg set<br/>(CAP_NET_ADMIN)"| WG["Kernel WireGuard<br/>(wg0)"]
+    S -->|"Linux Netlink (wgctrl)<br/>CAP_NET_ADMIN · UpdateOnly"| WG["Kernel WireGuard<br/>(wg0)"]
 ```
 
 1. The client fetches its public IP from an ordered list of HTTPS providers (with automatic fallback), refusing redirects and rejecting non-routable/bogon IPs.
 2. It seals `timestamp || ip` using a precomputed NaCl box shared key (X25519 + XSalsa20-Poly1305) and POSTs it to the server.
 3. The server checks the rate limit, decrypts with the precomputed shared key, validates the timestamp window and monotonic replay counter, and canonicalizes/validates the IP.
-4. The server checks `wg show <WG_INTERFACE> endpoints`. If the peer is already on `ip:PEER_PORT`, it does nothing. Otherwise it runs `wg set <WG_INTERFACE> peer <PEER_PUBLIC_KEY> endpoint <ip:PEER_PORT>` (failing if the peer doesn't exist rather than silently creating one).
+4. The server queries `<WG_INTERFACE>` directly via Netlink (`wgctrl`). If the peer is already on `ip:PEER_PORT`, it does nothing. Otherwise it updates the peer with `UpdateOnly: true` (so the kernel refuses to create a missing peer) and atomically persists `(timestamp, ip)` to `STATE_FILE` if configured.
 
-`wg0.conf` is never modified and the tunnel is never restarted.
+`wg0.conf` is never modified and the tunnel is never restarted. On VPS reboot, `wg-beacon-server` reloads `STATE_FILE` at startup and immediately reapplies the last known endpoint (and replay timestamp) without waiting for the next client tick.
 
 ### Wire format
 
@@ -90,6 +90,7 @@ CLI flags: `-keygen` (generate a hex NaCl box keypair and exit), `-once` (send a
 | `PEER_PUBLIC_KEY` | yes | | WireGuard base64 public key of the client peer |
 | `PEER_PORT` | yes | | WireGuard UDP port for the client's endpoint (`1-65535`) |
 | `ALLOW_PRIVATE_IPS` | no | `false` | Set `true` to permit RFC1918/ULA private IPs |
+| `STATE_FILE` | no | *(none)* | Path to persist last accepted IP & replay timestamp across restarts (systemd sets `/var/lib/wg-beacon/state.json`) |
 
 The server also exposes `GET /healthz` (`200 OK`) for liveness probes and handles `SIGINT`/`SIGTERM` gracefully.
 
@@ -128,16 +129,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-beacon-server
 ```
 
-The systemd unit runs as the unprivileged `wg-beacon` user with only `CAP_NET_ADMIN`, strict filesystem/device/kernel isolation, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK`, `MemoryDenyWriteExecute=true`, and `@system-service` syscall filtering.
-
-**Trade-off:** because the server never rewrites `wg0.conf`, the updated endpoint lives in kernel memory only. After a VPS reboot, `wg-quick` loads the old endpoint from `wg0.conf` until the next client beacon arrives (at most one `INTERVAL` later).
+The systemd unit runs as the unprivileged `wg-beacon` user with only `CAP_NET_ADMIN`, strict filesystem/device/kernel isolation, `StateDirectory=wg-beacon` (persisting `/var/lib/wg-beacon/state.json` so endpoints survive VPS reboots immediately), `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK`, `MemoryDenyWriteExecute=true`, and `@system-service` syscall filtering. No `wireguard-tools` (`wg`) binary is needed at runtime.
 
 ## Security
 
 - **Authenticated encryption with precomputed shared secret:** X25519 scalar multiplication runs once at startup (`box.Precompute`) and the raw private key is wiped from memory immediately; per-request verification is a fast Poly1305 MAC check, resisting CPU-exhaustion floods.
 - **Replay & flood protection:** 2-minute timestamp skew check, monotonic replay guard, 256-byte body limit, `4 KiB` header cap, and a built-in token-bucket rate limiter.
-- **Strict input validation:** IPs are parsed and canonicalized via `net/netip` and checked against loopback, link-local, multicast, unspecified, and private ranges. `WG_INTERFACE`, `PEER_PUBLIC_KEY`, `PORT`, `PEER_PORT`, and `ENDPOINT` are validated at startup. `wg` is invoked directly via `exec.CommandContext` (5s timeout, never a shell).
-- **Minimal dependencies:** only `golang.org/x/crypto` in `go.mod` — zero third-party HTTP/env/CLI frameworks.
+- **Strict input validation & zero subprocesses:** IPs are parsed and canonicalized via `net/netip` and checked against loopback, link-local, multicast, unspecified, and private ranges. `WG_INTERFACE`, `PEER_PUBLIC_KEY`, `PORT`, `PEER_PORT`, and `ENDPOINT` are validated at startup. WireGuard is updated directly via Linux Netlink (`wgctrl`) with `UpdateOnly: true` — zero `exec` / shell calls.
+- **Minimal dependencies:** the client only links `golang.org/x/crypto`; the server adds `golang.zx2c4.com/wireguard/wgctrl` for Netlink — zero third-party HTTP/env/CLI frameworks.
 - Never commit `pem/` or `.env` (`.gitignore` and `.dockerignore` exclude both).
 
 ## Development

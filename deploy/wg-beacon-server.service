@@ -6,8 +6,11 @@ Wants=network-online.target
 [Service]
 User=wg-beacon
 WorkingDirectory=/etc/wg-beacon
+StateDirectory=wg-beacon
+StateDirectoryMode=0750
+Environment=STATE_FILE=/var/lib/wg-beacon/state.json
 ExecStart=/usr/local/bin/wg-beacon-server
-# only `wg show` / `wg set` are run, which need CAP_NET_ADMIN and nothing else
+# talks directly to WireGuard over Linux netlink, which needs CAP_NET_ADMIN and nothing else
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=true
